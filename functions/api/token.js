@@ -1,26 +1,10 @@
 // Cloudflare Pages Function: POST /api/token  (Authorization: Bearer <Firebase ID token>)
-// { action:"teacher" } | { action:"student", seat } | { action:"kick", identity }
+// { action:"teacher" } | { action:"student", seat } | { action:"kick", identity } | { action:"evict", uid }
 // Needs: LIVEKIT_API_KEY, LIVEKIT_API_SECRET (secrets), LIVEKIT_URL
-const DB = "https://eduphilic-e94b3-default-rtdb.asia-southeast1.firebasedatabase.app/";
-const ADMINS = ["eduphilic11@gmail.com", "hello.havcan@gmail.com"];
-const ROOM = "eduphilic-test";
-const PROJECT = "eduphilic-e94b3";
-
-const json = (o, status = 200) =>
-  new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
-const fail = (error, status = 403) => { throw { error, status }; };
-
-const b64 = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const enc = o => b64(new TextEncoder().encode(JSON.stringify(o)));
-
-async function sign(env, sub, video, ttl) {
-  const now = Math.floor(Date.now() / 1000);
-  const data = enc({ alg: "HS256", typ: "JWT" }) + "." +
-    enc({ iss: env.LIVEKIT_API_KEY, sub, name: sub, nbf: now - 10, exp: now + ttl, video });
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.LIVEKIT_API_SECRET),
-    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return data + "." + b64(new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data))));
-}
+// Optional but recommended: FIREBASE_SA (service account JSON secret) -> server-written attendance
+import { DB, ADMINS, json, fail, verifyIdToken, adminDb } from "../_lib/fb.js";
+import { sign, removeParticipant, ROOM } from "../_lib/lk.js";
+import { hit } from "../_lib/rl.js";
 
 // Reads/writes use the caller's own token, so Firebase verifies it and applies the rules.
 // soft = a "permission denied" simply means "nothing there" (used for nodes older rule sets do not have)
@@ -31,31 +15,39 @@ async function db(path, token, { method = "GET", body, shallow, soft } = {}) {
   return r.json();
 }
 
-function claims(token) {
+// Attendance is written by the SERVER (admin access). Students can never write this node.
+// Join/leave times are added by /api/lkhook (LiveKit webhook); this only records who was given a pass.
+async function markPass(env, token, at, uid, seat) {
+  if (!env.FIREBASE_SA) return;
   try {
-    const p = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-    const c = JSON.parse(atob(p + "=".repeat((4 - p.length % 4) % 4)));
-    // quick sanity checks only; the real signature check is Firebase itself accepting the token in db()
-    if (c.aud !== PROJECT || c.iss !== "https://securetoken.google.com/" + PROJECT || !(c.exp * 1000 > Date.now())) throw 0;
-    return c;
-  } catch (e) { return fail("login", 401); }
+    const st = (await db("students/" + uid, token, { soft: true })) || {};
+    await adminDb(env, "attSrv/" + at + "/" + uid, { method: "PATCH",
+      body: { name: String(st.name || "Student").slice(0, 40), cls: st.cls || 0, seat, tokAt: Date.now() } });
+  } catch (e) { /* never block joining because of this */ }
 }
 
 export async function onRequestPost({ request, env }) {
   try {
     const origin = request.headers.get("origin");
     if (origin && new URL(origin).host !== new URL(request.url).host) fail("origin");
+
+    // cheap flood guard before any real work (best effort; also add the Cloudflare WAF rule from README)
+    const ip = request.headers.get("cf-connecting-ip") || "unknown";
+    if (!hit("tok-ip:" + ip, 60, 60000)) fail("slow-down", 429);
+
     if (!env.LIVEKIT_API_KEY || !env.LIVEKIT_API_SECRET || !env.LIVEKIT_URL) fail("setup", 500);
 
     const token = (request.headers.get("authorization") || "").replace(/^Bearer /, "");
-    const c = claims(token);
+    const c = await verifyIdToken(token); // real signature check, not only a sanity check
     const uid = String(c.user_id || c.sub || "");
     if (!/^[\w-]{1,128}$/.test(uid)) fail("login", 401);
+    if (!hit("tok-uid:" + uid, 15, 60000)) fail("slow-down", 429);
+
     let body; try { body = await request.json(); } catch (e) { fail("bad-request", 400); }
     if (!body || typeof body !== "object") fail("bad-request", 400);
     const url = env.LIVEKIT_URL;
 
-    if (body.action === "teacher" || body.action === "kick") {
+    if (body.action === "teacher" || body.action === "kick" || body.action === "evict") {
       if (!ADMINS.includes(String(c.email || "").toLowerCase()) || c.email_verified !== true) fail("admin");
       await db("students", token, { shallow: true }); // admin-only read: proves the token is genuine
 
@@ -64,20 +56,29 @@ export async function onRequestPost({ request, env }) {
           { room: ROOM, roomJoin: true, canPublish: true, canSubscribe: true, canPublishData: true }, 14400) });
       }
 
+      const at = await db("live/at", token);
+
+      if (body.action === "evict") {
+        // remove/suspend while class is running: cut the student out of the live room right now
+        const target = String(body.uid || "");
+        if (!/^[\w-]{1,128}$/.test(target)) fail("uid", 400);
+        if (!at) return json({ ok: true, live: false });
+        const seat = await db("seatOf/" + at + "/" + target, token, { soft: true });
+        await db("liveKicked/" + at + "/" + target, token, { method: "PUT", body: true });
+        if (Number.isInteger(seat) && seat >= 1 && seat <= 80) {
+          const st = await removeParticipant(env, "Student-" + seat);
+          if (st >= 400 && st !== 404) fail("livekit", 502);
+        }
+        return json({ ok: true, live: true });
+      }
+
       const m = /^Student-([1-9]|[1-7][0-9]|80)$/.exec(body.identity || "");
       if (!m) fail("identity", 400);
-      const at = await db("live/at", token);
       if (!at) fail("not-live", 409);
       const target = await db("seats/" + at + "/" + m[1], token);
       if (target) await db("liveKicked/" + at + "/" + target, token, { method: "PUT", body: true });
-
-      const admin = await sign(env, "server", { room: ROOM, roomAdmin: true }, 60);
-      const r = await fetch(url.replace(/^ws/, "http").replace(/\/$/, "") + "/twirp/livekit.RoomService/RemoveParticipant", {
-        method: "POST",
-        headers: { authorization: "Bearer " + admin, "content-type": "application/json" },
-        body: JSON.stringify({ room: ROOM, identity: body.identity })
-      });
-      if (!r.ok && r.status !== 404) fail("livekit", 502); // 404 = already left
+      const st = await removeParticipant(env, body.identity);
+      if (st >= 400 && st !== 404) fail("livekit", 502); // 404 = already left
       return json({ ok: true });
     }
 
@@ -97,6 +98,8 @@ export async function onRequestPost({ request, env }) {
       if (!pass) fail("locked");
       if (pass.at !== live.at) fail("not-live", 409);
       if ((await db("seats/" + live.at + "/" + seat, token)) !== uid) fail("seat");
+
+      await markPass(env, token, live.at, uid, seat);
 
       // short life: it is only needed to connect
       return json({ url, token: await sign(env, "Student-" + seat,
